@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import sa.uet.digitalwallet_system.adapter.in.security.JwtAuthenticationFilter;
@@ -24,6 +25,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.*;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -37,6 +39,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class TransferEndpointTest {
     private static final String PATH = "/api/v1/transactions/transfer";
     private static final String BODY = "{\"targetWalletNumber\":\"WAL20\",\"amount\":250,\"description\":\"Chuyen tien\"}";
+    private static final String KEY = "3f6c1a2e-8b4d-4e9a-9c7b-5d2e1f0a7b31";
     @Autowired WebApplicationContext context;
     @Autowired JwtTokenGenerator tokenGenerator;
     @MockitoBean GetWalletUseCase getWalletUseCase;
@@ -59,12 +62,9 @@ class TransferEndpointTest {
                 .andExpect(jsonPath("$.data.targetWalletId").value(20))
                 .andExpect(jsonPath("$.data.amount").value(250))
                 .andExpect(jsonPath("$.data.linkedBankAccountId").doesNotExist());
-        var captor = org.mockito.ArgumentCaptor.forClass(Wallet.class);
-        verify(saveWalletPort, times(2)).save(captor.capture());
-        assertEquals(10L, captor.getAllValues().get(0).getId());
-        assertEquals(750L, captor.getAllValues().get(0).getBalance());
-        assertEquals(20L, captor.getAllValues().get(1).getId());
-        assertEquals(750L, captor.getAllValues().get(1).getBalance());
+        verify(saveWalletPort).debitIfSufficient(10L, 250L);
+        verify(saveWalletPort).credit(20L, 250L);
+        verify(saveWalletPort, never()).save(any());
         verify(saveTransactionPort).save(any(Transaction.class));
     }
 
@@ -129,9 +129,41 @@ class TransferEndpointTest {
         noBusinessCalls();
     }
 
-    private org.springframework.test.web.servlet.ResultActions request(String body, String jwt) throws Exception {
+    @Test void idempotencyKeyHeaderBecomeReferenceCode() throws Exception {
+        stub(wallet(10, 1000, "ACTIVE"), wallet(20, 500, "ACTIVE"));
+        requestWithKey(KEY).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.referenceCode").value(KEY));
+    }
+
+    @Test void retryWithSameKeyReturnsSameTransactionWithoutWrites() throws Exception {
+        stub(wallet(10, 1000, "ACTIVE"), wallet(20, 500, "ACTIVE"));
+        when(loadTransactionPort.loadByReferenceCode(KEY)).thenReturn(Optional.of(
+                Transaction.builder().id(101L).referenceCode(KEY).type("TRANSFER")
+                        .sourceWalletId(10L).targetWalletId(20L).amount(250L).build()));
+        requestWithKey(KEY).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").value(101));
+        noWrites();
+    }
+
+    @Test void sameKeyDifferentBodyReturns422WithoutWrites() throws Exception {
+        stub(wallet(10, 1000, "ACTIVE"), wallet(20, 500, "ACTIVE"));
+        when(loadTransactionPort.loadByReferenceCode(KEY)).thenReturn(Optional.of(
+                Transaction.builder().id(101L).referenceCode(KEY).type("TRANSFER")
+                        .sourceWalletId(10L).targetWalletId(20L).amount(999L).build()));
+        requestWithKey(KEY).andExpect(status().isUnprocessableContent());
+        noWrites();
+    }
+
+    private ResultActions request(String body, String jwt) throws Exception {
         return mvc.perform(post(PATH).contentType(MediaType.APPLICATION_JSON)
                 .header("Authorization", "Bearer " + jwt).content(body));
+    }
+
+    private ResultActions requestWithKey(String key) throws Exception {
+        return mvc.perform(post(PATH).contentType(MediaType.APPLICATION_JSON)
+                .header("Authorization", "Bearer " + token())
+                .header("Idempotency-Key", key)
+                .content(BODY));
     }
 
     private String token() { return tokenGenerator.generateToken(User.builder().id(99L)
@@ -147,6 +179,8 @@ class TransferEndpointTest {
         when(loadWalletPort.loadById(10L)).thenReturn(Optional.of(source));
         when(loadWalletPort.loadByWalletNumber("WAL20")).thenReturn(Optional.of(target));
         when(saveTransactionPort.save(any(Transaction.class))).thenAnswer(call -> call.getArgument(0));
+        when(saveWalletPort.debitIfSufficient(anyLong(), anyLong())).thenReturn(true);
+        when(saveWalletPort.credit(anyLong(), anyLong())).thenReturn(true);
     }
 
     private void noWrites() { verifyNoInteractions(saveWalletPort, saveTransactionPort); }

@@ -42,4 +42,14 @@ public class WalletPersistenceAdapter implements LoadWalletPort, SaveWalletPort 
         WalletJpaEntity saved = walletRepository.save(entity);
         return walletMapper.toDomain(saved);
     }
+
+    @Override
+    public boolean debitIfSufficient(Long walletId, Long amount) {
+        return walletRepository.debitIfSufficient(walletId, amount) == 1;
+    }
+
+    @Override
+    public boolean credit(Long walletId, Long amount) {
+        return walletRepository.credit(walletId, amount) == 1;
+    }
 }
