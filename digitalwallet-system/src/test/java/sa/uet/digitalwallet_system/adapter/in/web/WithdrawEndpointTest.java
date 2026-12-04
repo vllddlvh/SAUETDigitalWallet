@@ -12,6 +12,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import sa.uet.digitalwallet_system.adapter.in.security.JwtAuthenticationFilter;
 import sa.uet.digitalwallet_system.adapter.in.security.SecurityConfig;
+import sa.uet.digitalwallet_system.adapter.in.web.ratelimit.UserRateLimiter;
 import sa.uet.digitalwallet_system.adapter.in.web.controller.TransactionController;
 import sa.uet.digitalwallet_system.adapter.in.web.handler.GlobalExceptionHandler;
 import sa.uet.digitalwallet_system.adapter.out.security.JwtTokenGenerator;
@@ -24,15 +25,17 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.*;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @WebMvcTest(controllers = TransactionController.class, properties = {
-        "app.jwt.secret=withdraw-endpoint-test-signing-key-2026", "app.jwt.expiration-ms=86400000"
+        "app.jwt.secret=withdraw-endpoint-test-signing-key-2026", "app.jwt.expiration-ms=86400000",
+        "app.ratelimit.enabled=false"   // many requests from one user per second here
 })
-@Import({SecurityConfig.class, JwtAuthenticationFilter.class, JwtTokenGenerator.class,
+@Import({SecurityConfig.class, JwtAuthenticationFilter.class, UserRateLimiter.class, JwtTokenGenerator.class,
         TransactionService.class, GlobalExceptionHandler.class})
 class WithdrawEndpointTest {
     private static final String PATH = "/api/v1/transactions/withdraw";
@@ -58,9 +61,8 @@ class WithdrawEndpointTest {
                 .andExpect(jsonPath("$.data.sourceWalletId").value(10))
                 .andExpect(jsonPath("$.data.linkedBankAccountId").value(501))
                 .andExpect(jsonPath("$.data.amount").value(250));
-        var wallet = org.mockito.ArgumentCaptor.forClass(Wallet.class);
-        verify(saveWalletPort).save(wallet.capture());
-        assertEquals(750L, wallet.getValue().getBalance());
+        verify(saveWalletPort).debitIfSufficient(10L, 250L);
+        verify(saveWalletPort, never()).save(any());
         var tx = org.mockito.ArgumentCaptor.forClass(Transaction.class);
         verify(saveTransactionPort).save(tx.capture());
         assertEquals("WITHDRAW", tx.getValue().getType());
@@ -71,9 +73,8 @@ class WithdrawEndpointTest {
     @Test void fullBalanceCanBeWithdrawn() throws Exception {
         stub(250, "ACTIVE", "ACTIVE");
         request(BODY, token()).andExpect(status().isOk());
-        var wallet = org.mockito.ArgumentCaptor.forClass(Wallet.class);
-        verify(saveWalletPort).save(wallet.capture());
-        assertEquals(0L, wallet.getValue().getBalance());
+        verify(saveWalletPort).debitIfSufficient(10L, 250L);
+        verify(saveWalletPort, never()).save(any());
     }
 
     @Test void insufficientBalanceReturns400WithoutWrites() throws Exception {
@@ -145,6 +146,8 @@ class WithdrawEndpointTest {
                 ? Optional.empty() : Optional.of(LinkedBankAccount.builder()
                 .id(501L).walletId(10L).status(bankStatus).build()));
         when(saveTransactionPort.save(any(Transaction.class))).thenAnswer(call -> call.getArgument(0));
+        when(saveWalletPort.debitIfSufficient(anyLong(), anyLong())).thenReturn(true);
+        when(saveWalletPort.credit(anyLong(), anyLong())).thenReturn(true);
     }
 
     private void noBusinessCalls() { verifyNoInteractions(getWalletUseCase, loadWalletPort,
