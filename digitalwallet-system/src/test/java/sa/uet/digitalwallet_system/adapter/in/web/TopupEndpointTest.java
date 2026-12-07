@@ -12,12 +12,15 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import sa.uet.digitalwallet_system.adapter.in.security.JwtAuthenticationFilter;
 import sa.uet.digitalwallet_system.adapter.in.security.SecurityConfig;
+import sa.uet.digitalwallet_system.adapter.in.web.ratelimit.UserRateLimiter;
 import sa.uet.digitalwallet_system.adapter.in.web.controller.TransactionController;
 import sa.uet.digitalwallet_system.adapter.in.web.handler.GlobalExceptionHandler;
 import sa.uet.digitalwallet_system.adapter.out.security.JwtTokenGenerator;
 import sa.uet.digitalwallet_system.application.port.in.GetWalletUseCase;
+import sa.uet.digitalwallet_system.application.port.in.SubmitTransferUseCase;
 import sa.uet.digitalwallet_system.application.port.out.*;
 import sa.uet.digitalwallet_system.application.service.TransactionService;
+import sa.uet.digitalwallet_system.domain.exception.BankUnavailableException;
 import sa.uet.digitalwallet_system.domain.exception.WalletNotFoundException;
 import sa.uet.digitalwallet_system.domain.model.*;
 
@@ -25,15 +28,18 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.*;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @WebMvcTest(controllers = TransactionController.class, properties = {
-        "app.jwt.secret=topup-endpoint-test-signing-key-2026", "app.jwt.expiration-ms=86400000"
+        "app.jwt.secret=topup-endpoint-test-signing-key-2026", "app.jwt.expiration-ms=86400000",
+        "app.ratelimit.enabled=false",   // many requests from one user per second here
+        "app.transfer.async=false"       // synchronous transfer, as in v4 (200, debited right away)
 })
-@Import({SecurityConfig.class, JwtAuthenticationFilter.class, JwtTokenGenerator.class,
+@Import({SecurityConfig.class, JwtAuthenticationFilter.class, UserRateLimiter.class, JwtTokenGenerator.class,
         TransactionService.class, GlobalExceptionHandler.class})
 class TopupEndpointTest {
     private static final String PATH = "/api/v1/transactions/topup";
@@ -46,6 +52,8 @@ class TopupEndpointTest {
     @MockitoBean LoadLinkedBankPort loadLinkedBankPort;
     @MockitoBean SaveTransactionPort saveTransactionPort;
     @MockitoBean LoadTransactionPort loadTransactionPort;
+    @MockitoBean BankGatewayPort bankGatewayPort;
+    @MockitoBean SubmitTransferUseCase submitTransferUseCase;
     MockMvc mvc;
 
     @BeforeEach void setUp() {
@@ -63,9 +71,8 @@ class TopupEndpointTest {
                 .andExpect(jsonPath("$.data.amount").value(250))
                 .andExpect(jsonPath("$.data.sourceWalletId").doesNotExist())
                 .andExpect(jsonPath("$.data.referenceCode").isNotEmpty());
-        var wallet = org.mockito.ArgumentCaptor.forClass(Wallet.class);
-        verify(saveWalletPort).save(wallet.capture());
-        assertEquals(1250L, wallet.getValue().getBalance());
+        verify(saveWalletPort).credit(10L, 250L);
+        verify(saveWalletPort, never()).save(any());
         var tx = org.mockito.ArgumentCaptor.forClass(Transaction.class);
         verify(saveTransactionPort).save(tx.capture());
         assertEquals("TOPUP", tx.getValue().getType());
@@ -142,6 +149,14 @@ class TopupEndpointTest {
         verifyNoInteractions(saveWalletPort, saveTransactionPort);
     }
 
+    @Test void topupWhenBankDownDoesNotCredit() throws Exception {
+        doThrow(new BankUnavailableException("down")).when(bankGatewayPort).charge(any(), anyLong(), any());
+        stub("ACTIVE", "ACTIVE");
+        request(BODY, token()).andExpect(status().isServiceUnavailable());
+        verify(saveWalletPort, never()).credit(any(), anyLong());
+        verify(saveTransactionPort, never()).save(any());
+    }
+
     private org.springframework.test.web.servlet.ResultActions request(String body, String jwt) throws Exception {
         return mvc.perform(post(PATH).contentType(MediaType.APPLICATION_JSON)
                 .header("Authorization", "Bearer " + jwt).content(body));
@@ -164,6 +179,8 @@ class TopupEndpointTest {
                 LinkedBankAccount.builder().id(501L).walletId(10L).status(bankStatus).build()));
         when(saveTransactionPort.save(any(Transaction.class)))
                 .thenAnswer(call -> call.getArgument(0));
+        when(saveWalletPort.credit(anyLong(), anyLong())).thenReturn(true);
+        when(saveWalletPort.debitIfSufficient(anyLong(), anyLong())).thenReturn(true);
     }
 
     private void noBusinessCalls() {
